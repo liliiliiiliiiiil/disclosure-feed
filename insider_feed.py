@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import datetime as dt
@@ -545,7 +546,7 @@ def load_state():
     try:
         with open(STATE_PATH) as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return set(), set(), _dry_map(None), {}, _dry_map(None)
     if isinstance(data, list):
         return set(data), set(), _dry_map(None), {}, _dry_map(None)
@@ -560,13 +561,20 @@ def save_state(keys, docs, dry, sic=None, fails=None):
     d = os.path.dirname(STATE_PATH)
     if d:
         os.makedirs(d, exist_ok=True)
-    with open(STATE_PATH, "w") as f:                      # 무한 증가 방지
-        json.dump({"keys": sorted(keys)[-50_000:],
-                   "docs": sorted(docs)[-50_000:],
-                   "dry": _dry_map(dry),
-                   # 티커의 SIC 는 바뀌지 않으므로 한 번 찾으면 계속 쓴다.
-                   "sic": dict(sorted((sic or {}).items())),
-                   "fails": _dry_map(fails)}, f)
+    # 같은 디렉터리에서 완성한 뒤 교체한다. 쓰기 실패 시 이전 기록을 보존한다.
+    data = {"keys": sorted(keys)[-50_000:],
+            "docs": sorted(docs)[-50_000:],
+            "dry": _dry_map(dry),
+            "sic": dict(sorted((sic or {}).items())),
+            "fails": _dry_map(fails)}
+    tmp = tempfile.NamedTemporaryFile("w", dir=d or ".", delete=False)
+    try:
+        with tmp:
+            json.dump(data, tmp)
+        os.replace(tmp.name, STATE_PATH)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
 def dry_streak(prev, parsed, found):
@@ -652,22 +660,28 @@ def paginate(items):
     영구 누락을 만들었기 때문이다. MAX_MESSAGES 를 넘긴 분량은 키를 돌려주지
     않으므로 상태에 기록되지 않고 다음 실행에서 다시 잡힌다.
     """
-    msgs, sent = [], set()
+    pages = _pages(items)
+    return [text for text, _ in pages], set().union(*(keys for _, keys in pages))
+
+
+def _pages(items):
+    """각 메시지에 실제로 포함된 키를 그 메시지와 함께 보관한다."""
+    pages = []
     cur, cur_keys, vis = [], set(), 0
 
     def flush():
         nonlocal cur, cur_keys, vis
-        msgs.append("\n".join(cur))
-        sent.update(cur_keys)
+        pages.append(("\n".join(cur), cur_keys))
         cur, cur_keys, vis = [], set(), 0
 
     for line, key in items:
         lv = len(TAG_RE.sub("", line)) + 1
         if cur and vis + lv > MSG_VISIBLE_LIMIT:
             flush()
-            if len(msgs) >= MAX_MESSAGES:
-                msgs[-1] += "\n…"
-                return msgs, sent
+            if len(pages) >= MAX_MESSAGES:
+                text, keys = pages[-1]
+                pages[-1] = (text + "\n…", keys)
+                return pages
             cur, vis = [CONT], len(TAG_RE.sub("", CONT)) + 1
         cur.append(line)
         vis += lv
@@ -675,7 +689,7 @@ def paginate(items):
             cur_keys.add(key)
     if cur:
         flush()
-    return msgs, sent
+    return pages
 
 
 def build_insider_message(buys, sells, date, total, filings, failed, broken):
@@ -832,6 +846,8 @@ COLLECTORS = (("house", house_ptr.collect_house),
 def run_congress():
     since = dt.date.today() - dt.timedelta(days=CONGRESS_LOOKBACK_DAYS)
     seen, done_docs, dry, sic, fails = load_state()
+    # 중도 실패 시 재수집할 문서의 건강도 카운터를 이중 집계하지 않는다.
+    prev_dry, prev_fails = dry.copy(), fails.copy()
 
     rows, scanned, fetched, failed = [], [], set(), []
     notices = []
@@ -869,13 +885,17 @@ def run_congress():
 
     annotate_overlap(fresh, sic)
 
+    scanned = [f for f in scanned if f["doc_id"] not in seen]
     sent = set()
     if fresh or scanned or broken or notices:
-        msgs, sent = paginate(
-            build_congress_message(fresh, scanned, since, broken, notices))
-        for m in msgs:
-            send(m)
-    seen |= sent
+        pages = _pages(build_congress_message(fresh, scanned, since, broken, notices))
+        for text, keys in pages:
+            send(text)
+            if keys:
+                sent.update(keys)
+                seen.update(keys)
+                # 같은 문서의 다음 페이지가 남아 있을 수 있어 문서 완료는 아래에서만 처리한다.
+                save_state(seen, done_docs, prev_dry, sic, prev_fails)
     print(f"congress fetched={len(fetched)} new={len(fresh)} "
           f"scanned={len(scanned)} sent={len(sent)} dry={dry} fails={fails} "
           f"overlap={sum(1 for r in fresh if r.get('overlap'))}")
